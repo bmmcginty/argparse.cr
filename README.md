@@ -73,6 +73,63 @@ serve.add_argument("files", nargs: "*")
 options = parser.parse_args(["serve", "a.txt", "--port", "9000"])
 ```
 
+### Layered argument sources
+
+As a Crystal-specific extension, parse methods accept fallback argument
+sources after `ARGV`.  Earlier sources have higher priority, and precedence is
+resolved by destination before conversion or validation:
+
+```crystal
+parser = Argparse::ArgumentParser.new(prog: "demo", env_prefix: "DEMO_")
+parser.add_argument("--browser", env: "TAWB_BROWSER",
+  choices: ["chromium", "firefox"], default: "chromium")
+parser.add_argument("--port", type: "int", default: 8080_i64)
+
+args = parser.parse_args(
+  ARGV,
+  Argparse::Environment.new(ENV),
+  Argparse::SettingsFile.new("~/.config/demo/settings", optional: true)
+)
+
+args.source(:browser)    # => "the command line", "TAWB_BROWSER", "default", ...
+args.provided?(:browser) # => true when supplied by a source
+args.defaulted?(:browser) # => true when only the default applied
+```
+
+`SettingsFile` lines use the first whitespace boundary to split an option key
+from its value:
+
+```text
+# comment
+browser firefox
+profile My Work Profile
+port-start 9000
+verbose
+empty=
+--
+/a/positional/file
+```
+
+The first word becomes `--key` unless it already starts with a prefix
+character.  `key=value` preserves empty values, bare keys act as flags, blank
+lines and comments are ignored, and lines after a bare `--` become positional
+arguments one per line.  Missing optional files contribute no arguments.
+
+Environment mappings are declared with `env: "VARIABLE"` or derived from
+`env_prefix:` using the destination name.  `env: false` opts an argument out.
+Boolean environment values accept case-insensitive `true`/`false`, `yes`/`no`,
+`on`/`off`, and `1`/`0`; `env_separator:` splits multi-value/repeated values.
+The source is always supplied explicitly, so environment variables are just
+another layer rather than an implicit parser behavior.
+
+All four entry points (`parse_args`, `parse_known_args`,
+`parse_intermixed_args`, and `parse_known_intermixed_args`) accept layers.
+Higher-priority values suppress lower-priority values for the same
+destination, including mutex group members and `append`/`extend`/`count`
+actions; repeated uses within the winning layer still behave normally.
+Defaults are applied only after merging, and required arguments can be
+satisfied by any layer.
+
 The public API mirrors Python where Crystal allows it:
 
 * `ArgumentParser.new(prog:, usage:, description:, epilog:, parents:,
@@ -81,7 +138,8 @@ The public API mirrors Python where Crystal allows it:
   suggest_on_error:)`, plus a `width:` extension that controls help wrapping
   (default `78`, the terminal width Python uses).
 * `add_argument(*names, action:, nargs:, const:, default:, type:, choices:,
-  required:, help:, metavar:, dest:, version:, deprecated:)`.  `action` accepts
+  required:, help:, metavar:, dest:, version:, deprecated:, env:,
+  env_separator:)`.  `action` accepts
   the built-in names (`store`, `store_const`, `store_true`, `store_false`,
   `append`, `append_const`, `extend`, `count`, `help`, `version`,
   `boolean_optional`), `Argparse::BooleanOptionalAction`, or a custom
@@ -99,8 +157,14 @@ The public API mirrors Python where Crystal allows it:
   `add_mutually_exclusive_group(required:)`, `add_subparsers(...)`,
   `SubparsersAction#add_parser(name, aliases:, help:, deprecated:, ...)`,
   `set_defaults(**defaults)`, and `get_default(dest)`.
-* `parse_args(args, namespace)`, `parse_known_args(args, namespace)`,
-  `parse_intermixed_args`, and `parse_known_intermixed_args`.
+* `parse_args(args, layers..., namespace:)`, `parse_known_args`,
+  `parse_intermixed_args`, and `parse_known_intermixed_args`.  Layers may be
+  `Argparse::Source` objects, `Argparse::SettingsFile`,
+  `Argparse::Environment`, or plain `Enumerable(String)` lists.
+* `Argparse::Source` is the extension point for custom argument sources;
+  `Argparse::Token` and `Argparse::Assignment` carry per-token source metadata.
+* Namespaces expose `source(key)`, `sources`, `sources_for(key)`, `provided?`,
+  and `defaulted?` for provenance tracking.
 * `fromfile_prefix_chars:` argument files, with an overridable
   `convert_arg_line_to_args(line)` hook.
 * `conflict_handler: "error" | "resolve"` and `parents: [parser, ...]`.
@@ -129,7 +193,7 @@ the expectations are Python's, not hand-written approximations:
 
 ```console
 $ crystal spec
-1001 examples, 0 failures
+1024 examples, 0 failures
 ```
 
 * `spec/fixtures/cpython_test_argparse.json` holds the data driven

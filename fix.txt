@@ -38,6 +38,14 @@ Items are checked off as they are implemented and verified.
 - [x] `parser.exit(status, message)` and `ArgumentParser.print_message` extension points
 - [x] help rendering for suppressed groups, raw text, defaults, and metavar-type formatters
 
+## Crystal-specific extensions
+
+- [x] layered argument sources with destination-based precedence
+- [x] `SettingsFile` key/value source with line provenance and positional `--` section
+- [x] `Environment` source with `env:`, `env_prefix:`, boolean spellings, and separators
+- [x] namespace source provenance (`source`, `sources_for`, `provided?`, `defaulted?`)
+- [x] layered support on all four parse entry points
+
 ## Verification
 
 - [x] Extend the CPython extractor to cover newly supported parser keywords, actions, and types

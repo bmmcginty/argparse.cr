@@ -252,3 +252,29 @@ describe "usage guide" do
     value.imag.should eq(2.0)
   end
 end
+
+describe "layered argument sources usage" do
+  it "layers command line, environment, settings, and defaults with provenance" do
+    path = File.join(Dir.tempdir, "argparse-usage-layers-#{Process.pid}")
+    File.write(path, "browser firefox\nport 7000\n")
+    begin
+      parser = Argparse::ArgumentParser.new(prog: "demo", exit_on_error: false)
+      parser.add_argument("--browser", env: "DEMO_BROWSER", default: "chromium")
+      parser.add_argument("--port", type: "int", env: "DEMO_PORT", default: 8080_i64)
+
+      args = parser.parse_args(
+        ["--browser", "cli-browser"],
+        Argparse::Environment.new({"DEMO_BROWSER" => "env-browser", "DEMO_PORT" => "9000"}),
+        Argparse::SettingsFile.new(path))
+
+      args.string(:browser).should eq("cli-browser")
+      args.int(:port).should eq(9000_i64)
+      args.source(:browser).should eq("the command line")
+      args.source(:port).should eq("DEMO_PORT")
+      args.provided?(:port).should be_true
+      args.defaulted?(:port).should be_false
+    ensure
+      File.delete(path) rescue nil
+    end
+  end
+end
