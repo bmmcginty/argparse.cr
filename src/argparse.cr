@@ -301,6 +301,9 @@ module Argparse
   # The result of a successful parse.
   class Namespace
     getter values : Hash(String, Value)
+    getter sources = {} of String => String?
+    getter source_history = {} of String => Array(String)
+    getter explicit_keys = Set(String).new
 
     def initialize(@values = {} of String => Value)
     end
@@ -319,6 +322,35 @@ module Argparse
 
     def has_key?(key : String | Symbol) : Bool
       @values.has_key?(key.to_s)
+    end
+
+    # The label of the source that supplied the winning value for *key*.
+    def source(key : String | Symbol) : String?
+      @sources[key.to_s]?
+    end
+
+    # True when *key* was supplied by an argument source rather than a default.
+    def provided?(key : String | Symbol) : Bool
+      @explicit_keys.includes?(key.to_s)
+    end
+
+    def defaulted?(key : String | Symbol) : Bool
+      !provided?(key) && @values.has_key?(key.to_s) && source(key) == "default"
+    end
+
+    def sources_for(key : String | Symbol) : Array(String)
+      @source_history[key.to_s]? || [] of String
+    end
+
+    # :nodoc:
+    def record_source(key : String | Symbol, label : String?, explicit : Bool = true) : Nil
+      name = key.to_s
+      @sources[name] = label
+      if label
+        history = @source_history[name] ||= [] of String
+        history << label
+      end
+      @explicit_keys << name if explicit
     end
 
     def keys : Array(String)
@@ -421,6 +453,8 @@ module Argparse
     property subparsers : SubparsersAction?
     getter deprecated : Bool
     getter custom_action : Action?
+    getter env_name : String?
+    getter env_separator : String?
 
     def initialize(@option_strings : Array(String), @dest : String,
                    @action : String, @nargs : Nil | Int32 | String | Suppress,
@@ -432,7 +466,9 @@ module Argparse
                    @dest_suppressed : Bool = false,
                    @subparsers : SubparsersAction? = nil,
                    @deprecated : Bool = false,
-                   @custom_action : Action? = nil)
+                   @custom_action : Action? = nil,
+                   @env_name : String? = nil,
+                   @env_separator : String? = nil)
     end
 
     # True for `-x`/`--foo` style arguments.
@@ -550,6 +586,185 @@ module Argparse
     end
 
   end
+
+  # One argument token from a source, optionally carrying a source label.
+  record Token, value : String, source : String? = nil
+
+  # An explicit assignment from a source that cannot be expressed as a plain
+  # command-line token, such as an environment boolean.  When `convert` is
+  # true, `value` is a raw string that must go through the argument converter.
+  record Assignment,
+    argument : Argument,
+    value : Value,
+    source : String? = nil,
+    convert : Bool = false
+
+  alias SourceEntry = Token | Assignment
+
+  # A source of fallback arguments for a parse.  Subclasses may override
+  # `arguments(parser)` for a simple token list, or `entries(parser)` when
+  # per-token source metadata or explicit assignments are needed.
+  abstract class Source
+    def source_label : String?
+      nil
+    end
+
+    def arguments(parser : ArgumentParser) : Array(String)
+      entries(parser).compact_map do |entry|
+        entry.is_a?(Token) ? entry.value : nil
+      end
+    end
+
+    def entries(parser : ArgumentParser) : Array(SourceEntry)
+      label = source_label
+      arguments(parser).map { |value| Token.new(value, label).as(SourceEntry) }
+    end
+  end
+
+  # Reads fallback arguments from a newline-delimited settings file.
+  # Blank lines and lines whose first non-space character is `#` are ignored.
+  # A line is split at the first whitespace boundary; the first word becomes
+  # an option (with a `--` prefix unless already prefixed) and the remainder is
+  # its value.  `key=value` is also accepted, preserving an empty value.
+  # Everything after a bare `--` line is treated as one positional per line.
+  class SettingsFile < Source
+    getter path : String
+    getter optional : Bool
+
+    def initialize(@path : String, @optional : Bool = false)
+    end
+
+    def source_label : String?
+      @path
+    end
+
+    def arguments(parser : ArgumentParser) : Array(String)
+      entries(parser).compact_map do |entry|
+        entry.is_a?(Token) ? entry.value : nil
+      end
+    end
+
+    def entries(parser : ArgumentParser) : Array(SourceEntry)
+      unless File.exists?(@path)
+        return [] of SourceEntry if @optional
+        raise ArgumentError.new("argument file not found: #{@path}")
+      end
+
+      result = [] of SourceEntry
+      positionals_only = false
+      File.read(@path).lines.each_with_index do |raw_line, index|
+        line_number = index + 1
+        line = raw_line.strip
+        next if line.empty? || line.starts_with?('#')
+        label = "#{@path}:#{line_number}"
+        if !positionals_only && line == "--"
+          positionals_only = true
+          next
+        end
+        if positionals_only
+          result << Token.new(line, label)
+          next
+        end
+
+        key = line
+        value : String? = nil
+        if equal = line.index('=')
+          before = line[0...equal]
+          unless before.empty? || before.includes?(' ') || before.includes?('\t')
+            key = before
+            value = line[(equal + 1)..]?.to_s
+          end
+        end
+        if value.nil?
+          if match = /\A(\S+)(?:\s+(.*))?\z/.match(line)
+            key = match[1]
+            value = match[2]?
+          end
+        end
+        next if key.empty?
+
+        option = if parser.prefix_chars.includes?(key[0])
+                   key
+                 elsif parser.prefix_chars.includes?('-')
+                   "--#{key}"
+                 else
+                   prefix = parser.prefix_chars[0]? || '-'
+                   "#{prefix}#{prefix}#{key}"
+                 end
+        result << Token.new(option, label)
+        result << Token.new(value, label) unless value.nil?
+      end
+      result
+    end
+  end
+
+  # Reads fallback arguments from environment variable mappings declared with
+  # `add_argument(..., env: ...)`.
+  class Environment < Source
+    @lookup : Proc(String, String?)
+
+    def initialize(values : Hash(String, String))
+      @lookup = ->(key : String) { values[key]? }
+    end
+
+    def initialize(env : ENV.class)
+      @lookup = ->(key : String) { env[key]? }
+    end
+
+    def initialize(&@lookup : String -> String?)
+    end
+
+    def entries(parser : ArgumentParser) : Array(SourceEntry)
+      result = [] of SourceEntry
+      parser.actions.each do |action|
+        name = action.env_name
+        next unless name
+        raw = @lookup.call(name)
+        next if raw.nil?
+
+        case action.action
+        when "store_true", "store_false", "boolean_optional"
+          value = Environment.parse_boolean(raw, action)
+          result << Assignment.new(action, value, name, false)
+        when "count"
+          stripped = raw.strip
+          value = if stripped.matches?(/\A[+-]?\d+\z/)
+                    stripped.to_i64.as(Value)
+                  else
+                    Environment.parse_boolean(raw, action) ? 1_i64.as(Value) : 0_i64.as(Value)
+                  end
+          result << Assignment.new(action, value, name, false)
+        else
+          if action.option?
+            next if action.nargs == 0
+            option_string = action.option_strings.first
+            result << Token.new(option_string, name)
+            if separator = action.env_separator
+              raw.split(separator).each { |part| result << Token.new(part, name) }
+            else
+              result << Token.new(raw, name)
+            end
+          else
+            result << Assignment.new(action, raw, name, true)
+          end
+        end
+      end
+      result
+    end
+
+    private def self.parse_boolean(raw : String, action : Argument) : Bool
+      case raw.strip.downcase
+      when "true", "yes", "on", "1"   then true
+      when "false", "no", "off", "0"  then false
+      else
+        raise ArgumentError.new("invalid boolean value #{Argparse.py_repr(raw)}", action.name)
+      end
+    end
+  end
+
+  # A source accepted by the parse methods: a named source or any enumerable
+  # of argument strings.
+  alias LayerInput = Source | Enumerable(String)
 
   # Base help formatter.  The public hook points mirror the parts of Python's
   # HelpFormatter that affect rendered plain-text output.  Custom subclasses
@@ -710,6 +925,7 @@ module Argparse
                    add_help : Bool = true, allow_abbrev : Bool = true,
                    exit_on_error : Bool = true,
                    suggest_on_error : Bool = false,
+                   env_prefix : String? = nil,
                    width : Int32 = 78) : ArgumentParser
       if @name_parser_map.has_key?(name)
         raise ConfigurationError.new("conflicting subparser: #{name}")
@@ -727,7 +943,7 @@ module Argparse
         allow_abbrev: allow_abbrev,
         argument_default: Argparse.normalize(argument_default),
         conflict_handler: conflict_handler, exit_on_error: exit_on_error,
-        suggest_on_error: suggest_on_error,
+        suggest_on_error: suggest_on_error, env_prefix: env_prefix,
         fromfile_prefix_chars: fromfile_prefix_chars, width: width)
 
       if help
@@ -848,6 +1064,7 @@ module Argparse
     getter formatter : HelpFormatter
     property exit_on_error : Bool
     getter suggest_on_error : Bool
+    getter env_prefix : String?
 
     NEGATIVE_NUMBER = /\A-\.?\d/
 
@@ -872,6 +1089,7 @@ module Argparse
                    conflict_handler : String = "error",
                    @exit_on_error : Bool = true,
                    @suggest_on_error : Bool = false,
+                   @env_prefix : String? = nil,
                    @width : Int32 = 78,
                    formatter_class : HelpFormatter.class | Proc(String, HelpFormatter) = HelpFormatter)
       @prog = prog || File.basename(PROGRAM_NAME)
@@ -897,6 +1115,11 @@ module Argparse
       parents.each { |parent| add_parent(parent) }
     end
 
+    # The arguments registered on this parser, in declaration order.
+    def actions : Array(Argument)
+      @actions
+    end
+
     # ---------------------------------------------------------------
     # Defining arguments
     # ---------------------------------------------------------------
@@ -911,9 +1134,12 @@ module Argparse
                      metavar : String | Array(String) | Tuple | Suppress | Nil = nil,
                      dest : String | Suppress | Nil = nil,
                      version : String | Nil = nil,
-                     deprecated : Bool = false) : Argument
+                     deprecated : Bool = false,
+                     env : String | Bool | Nil = nil,
+                     env_separator : String | Nil = nil) : Argument
       add_argument_impl(args.to_a, action, nargs, const, default, type,
-        choices, required, help, metavar, dest, version, nil, nil, deprecated)
+        choices, required, help, metavar, dest, version, nil, nil, deprecated,
+        env, env_separator)
     end
 
     def add_argument(*args : String, action : String | Action | Action.class | BooleanOptionalAction.class | Nil = nil,
@@ -927,9 +1153,12 @@ module Argparse
                      dest : String | Suppress | Nil = nil,
                      version : String | Nil = nil,
                      deprecated : Bool = false,
+                     env : String | Bool | Nil = nil,
+                     env_separator : String | Nil = nil,
                      &converter : String -> Value) : Argument
       add_argument_impl(args.to_a, action, nargs, const, default, type,
-        choices, required, help, metavar, dest, version, converter, nil, deprecated)
+        choices, required, help, metavar, dest, version, converter, nil, deprecated,
+        env, env_separator)
     end
 
     # :nodoc:
@@ -938,14 +1167,14 @@ module Argparse
         options.fetch(:const, UNSET), options.fetch(:default, UNSET), options[:type]?,
         options[:choices]?, options[:required]?, options[:help]?,
         options[:metavar]?, options[:dest]?, options[:version]?, nil, group,
-        options[:deprecated]? == true)
+        options[:deprecated]? == true, options[:env]?, options[:env_separator]?)
     end
 
     # :nodoc:
     def add_group_argument(group : ArgumentGroup, *args : String,
                            &converter : String -> Value) : Argument
       add_argument_impl(args.to_a, nil, nil, UNSET, UNSET, nil, nil, nil,
-        nil, nil, nil, nil, converter, group, false)
+        nil, nil, nil, nil, converter, group, false, nil, nil)
     end
 
     # :nodoc:
@@ -954,7 +1183,7 @@ module Argparse
         options.fetch(:const, UNSET), options.fetch(:default, UNSET), options[:type]?,
         options[:choices]?, options[:required]?, options[:help]?,
         options[:metavar]?, options[:dest]?, options[:version]?, nil, group,
-        options[:deprecated]? == true)
+        options[:deprecated]? == true, options[:env]?, options[:env_separator]?)
     end
 
     # :nodoc:
@@ -963,7 +1192,7 @@ module Argparse
         options.fetch(:const, UNSET), options.fetch(:default, UNSET), options[:type]?,
         options[:choices]?, options[:required]?, options[:help]?,
         options[:metavar]?, options[:dest]?, options[:version]?, nil, group.container,
-        options[:deprecated]? == true)
+        options[:deprecated]? == true, options[:env]?, options[:env_separator]?)
       register_mutex_argument(group, argument)
     end
 
@@ -971,7 +1200,7 @@ module Argparse
     def add_mutex_argument(group : MutuallyExclusiveGroup, *args : String,
                            &converter : String -> Value) : Argument
       argument = add_argument_impl(args.to_a, nil, nil, UNSET, UNSET, nil, nil,
-        nil, nil, nil, nil, nil, converter, group.container, false)
+        nil, nil, nil, nil, nil, converter, group.container, false, nil, nil)
       register_mutex_argument(group, argument)
     end
 
@@ -981,7 +1210,7 @@ module Argparse
         options.fetch(:const, UNSET), options.fetch(:default, UNSET), options[:type]?,
         options[:choices]?, options[:required]?, options[:help]?,
         options[:metavar]?, options[:dest]?, options[:version]?, nil, group.container,
-        options[:deprecated]? == true)
+        options[:deprecated]? == true, options[:env]?, options[:env_separator]?)
       register_mutex_argument(group, argument)
     end
 
@@ -1004,7 +1233,9 @@ module Argparse
                                   version : String?,
                                   converter : Proc(String, Value)?,
                                   target_group : ArgumentGroup?,
-                                  deprecated : Bool = false) : Argument
+                                  deprecated : Bool = false,
+                                  raw_env : String | Bool | Nil = nil,
+                                  env_separator : String | Nil = nil) : Argument
       const = Argparse.normalize(raw_const)
       default = Argparse.normalize(raw_default)
       type = raw_type.is_a?(String) ? raw_type : (raw_type.is_a?(Symbol) ? raw_type.to_s : nil)
@@ -1055,6 +1286,17 @@ module Argparse
         destination = names.first
         option_strings = [] of String
       end
+
+      env_name = case raw_env
+                 when String
+                   raw_env
+                 when false
+                   nil
+                 else
+                   if prefix = @env_prefix
+                     "#{prefix}#{destination.upcase}"
+                   end
+                 end
 
       custom_action = case action
                       when Action          then action
@@ -1121,7 +1363,7 @@ module Argparse
       argument = Argument.new(option_strings, destination, action_name,
         effective_nargs, resolved_const, resolved_default, type, choices,
         required_flag, help, normalized_metavar, version, effective_converter,
-        dest_suppressed, nil, deprecated, custom_action)
+        dest_suppressed, nil, deprecated, custom_action, env_name, env_separator)
       if custom = custom_action
         custom.option_strings = option_strings
         custom.dest = destination
@@ -1246,9 +1488,12 @@ module Argparse
                      metavar : String | Array(String) | Tuple | Suppress | Nil = nil,
                      dest : String | Suppress | Nil = nil,
                      version : String | Nil = nil,
-                     deprecated : Bool = false) : Argument
+                     deprecated : Bool = false,
+                     env : String | Bool | Nil = nil,
+                     env_separator : String | Nil = nil) : Argument
       add_argument_impl(names, action, nargs, const, default, type,
-        choices, required, help, metavar, dest, version, nil, nil, deprecated)
+        choices, required, help, metavar, dest, version, nil, nil, deprecated,
+        env, env_separator)
     end
 
     # Adds a named group of arguments.  Groups are rendered as their own help
@@ -1339,7 +1584,7 @@ module Argparse
       end
 
       argument = add_argument_impl([dest_name], "parsers", "A...", UNSET, UNSET,
-        nil, nil, required, help, metavar, nil, nil, nil, target_group, false)
+        nil, nil, required, help, metavar, nil, nil, nil, target_group, false, nil, nil)
       argument.dest_suppressed = dest.is_a?(Suppress) || dest.nil?
       action = SubparsersAction.new(self, argument, computed_prog, parser_class)
       argument.subparsers = action
