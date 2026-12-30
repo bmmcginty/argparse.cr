@@ -346,9 +346,9 @@ module Argparse
     def record_source(key : String | Symbol, label : String?, explicit : Bool = true) : Nil
       name = key.to_s
       @sources[name] = label
-      if label
+      if label && explicit
         history = @source_history[name] ||= [] of String
-        history << label
+        history << label unless history.last? == label
       end
       @explicit_keys << name if explicit
     end
@@ -738,10 +738,19 @@ module Argparse
           if action.option?
             next if action.nargs == 0
             option_string = action.option_strings.first
-            result << Token.new(option_string, name)
             if separator = action.env_separator
-              raw.split(separator).each { |part| result << Token.new(part, name) }
+              parts = raw.split(separator)
+              if action.nargs.nil? || action.nargs == "?"
+                parts.each do |part|
+                  result << Token.new(option_string, name)
+                  result << Token.new(part, name)
+                end
+              else
+                result << Token.new(option_string, name)
+                parts.each { |part| result << Token.new(part, name) }
+              end
             else
+              result << Token.new(option_string, name)
               result << Token.new(raw, name)
             end
           else
@@ -752,7 +761,7 @@ module Argparse
       result
     end
 
-    private def self.parse_boolean(raw : String, action : Argument) : Bool
+    def self.parse_boolean(raw : String, action : Argument) : Bool
       case raw.strip.downcase
       when "true", "yes", "on", "1"   then true
       when "false", "no", "off", "0"  then false
@@ -1025,18 +1034,45 @@ module Argparse
     end
   end
 
+  # A raw explicit occurrence collected before conversion or execution.
+  private record RawOccurrence,
+    action : Argument,
+    arg_strings : Array(String),
+    option_string : String?,
+    source : String?,
+    sequence : Int32,
+    explicit_value : Value = nil,
+    has_explicit_value : Bool = false,
+    convert_value : Bool = false
+
   # Mutable state threaded through a single parse.
   private class ParseRun
     property namespace : Namespace
     property positionals : Array(Argument)
+    property collecting : Bool
+    property source : String?
+    property token_sources : Array(String?)?
+    property current_source : String?
+    property sequence : Int32
     getter extras = [] of String
     getter extras_pattern = [] of Char
     getter warned = Set(String).new
     getter seen_actions = Set(Argument).new
     getter seen_non_default = Set(Argument).new
+    getter occurrences = [] of RawOccurrence
 
-    def initialize(@namespace : Namespace, actions : Array(Argument))
+    def initialize(@namespace : Namespace, actions : Array(Argument),
+                   @collecting : Bool = false, @source : String? = nil,
+                   @token_sources : Array(String?)? = nil)
       @positionals = actions.reject(&.option?)
+      @current_source = @source
+      @sequence = 0
+    end
+
+    def next_sequence : Int32
+      current = @sequence
+      @sequence += 1
+      current
     end
   end
 
@@ -1640,9 +1676,10 @@ module Argparse
     # Parsing
     # ---------------------------------------------------------------
 
-    def parse_args(args : Enumerable(String) = ARGV,
+    def parse_args(args : Enumerable(String) = ARGV, *layers,
                    namespace : Namespace? = nil) : Namespace
-      result, extras = parse_known_args(args, namespace)
+      prepared_namespace, layer_list = prepare_layers(layers, namespace)
+      result, extras = parse_known_args_mode(args, prepared_namespace, false, layer_list)
       unless extras.empty?
         message = "unrecognized arguments: #{extras.join(' ')}"
         if @exit_on_error
@@ -1654,19 +1691,21 @@ module Argparse
       result
     end
 
-    def parse(args : Enumerable(String) = ARGV,
+    def parse(args : Enumerable(String) = ARGV, *layers,
               namespace : Namespace? = nil) : Namespace
-      parse_args(args, namespace)
+      parse_args(args, *layers, namespace: namespace)
     end
 
-    def parse_known_args(args : Enumerable(String) = ARGV,
+    def parse_known_args(args : Enumerable(String) = ARGV, *layers,
                          namespace : Namespace? = nil) : Tuple(Namespace, Array(String))
-      parse_known_args_mode(args, namespace, false)
+      prepared_namespace, layer_list = prepare_layers(layers, namespace)
+      parse_known_args_mode(args, prepared_namespace, false, layer_list)
     end
 
-    def parse_intermixed_args(args : Enumerable(String) = ARGV,
+    def parse_intermixed_args(args : Enumerable(String) = ARGV, *layers,
                               namespace : Namespace? = nil) : Namespace
-      result, extras = parse_known_intermixed_args(args, namespace)
+      prepared_namespace, layer_list = prepare_layers(layers, namespace)
+      result, extras = parse_known_intermixed_mode(args, prepared_namespace, layer_list)
       unless extras.empty?
         message = "unrecognized arguments: #{extras.join(' ')}"
         if @exit_on_error
@@ -1678,40 +1717,214 @@ module Argparse
       result
     end
 
-    def parse_known_intermixed_args(args : Enumerable(String) = ARGV,
+    def parse_known_intermixed_args(args : Enumerable(String) = ARGV, *layers,
                                     namespace : Namespace? = nil) : Tuple(Namespace, Array(String))
+      prepared_namespace, layer_list = prepare_layers(layers, namespace)
+      parse_known_intermixed_mode(args, prepared_namespace, layer_list)
+    end
+
+    private def parse_known_intermixed_mode(args : Enumerable(String),
+                                            namespace : Namespace?,
+                                            layers : Array(LayerInput)) : Tuple(Namespace, Array(String))
       incompatible = @actions.find do |action|
         !action.option? && (action.nargs == "A..." || action.nargs == "...")
       end
       if incompatible
         raise ConfigurationError.new("parse_intermixed_args: positional arg with nargs=#{incompatible.nargs}")
       end
-      parse_known_args_mode(args, namespace, true)
+      parse_known_args_mode(args, namespace, true, layers)
+    end
+
+    private def prepare_layers(layers, namespace : Namespace?) : Tuple(Namespace?, Array(LayerInput))
+      result = [] of LayerInput
+      layers.each do |layer|
+        case layer
+        when Namespace
+          if namespace || !result.empty?
+            raise ConfigurationError.new("namespace must be the final positional parse argument")
+          end
+          namespace = layer
+        when Source
+          result << layer
+        when Enumerable(String)
+          result << layer
+        else
+          raise ConfigurationError.new("unsupported argument source: #{layer.inspect}")
+        end
+      end
+      {namespace, result}
     end
 
     private def parse_known_args_mode(args : Enumerable(String),
                                       namespace : Namespace?,
-                                      intermixed : Bool) : Tuple(Namespace, Array(String))
+                                      intermixed : Bool,
+                                      layers : Array(LayerInput) = [] of LayerInput) : Tuple(Namespace, Array(String))
       namespace ||= Namespace.new
+      namespace.keys.each do |key|
+        namespace.record_source(key, "namespace", false) if namespace.source(key).nil?
+      end
       @actions.each do |argument|
         next if argument.dest_suppressed
         next if namespace.has_key?(argument.dest)
         default = argument.default
         next if default.is_a?(Suppress) || default.is_a?(Unset)
         namespace[argument.dest] = clone_value(default)
+        namespace.record_source(argument.dest, "default", false)
       end
       @parser_defaults.each do |dest, default|
         next if namespace.has_key?(dest)
         next if default.is_a?(Suppress) || default.is_a?(Unset)
         namespace[dest] = clone_value(default)
+        namespace.record_source(dest, "default", false)
       end
       begin
-        extras = parse_known_args_impl(args.to_a, namespace, intermixed)
+        extras = if layers.empty?
+                   parse_known_args_impl(args.to_a, namespace, intermixed)
+                 else
+                   parse_known_args_layered(args.to_a, layers, namespace, intermixed)
+                 end
       rescue ex : ArgumentError
         raise ex unless @exit_on_error
         error(ex.message || "")
       end
       {namespace, extras}
+    end
+
+    private def occurrence_key(action : Argument) : String
+      action.dest_suppressed ? "__action:#{action.object_id}" : action.dest
+    end
+
+    private def parse_known_args_layered(arg_strings : Array(String),
+                                         layers : Array(LayerInput),
+                                         namespace : Namespace,
+                                         intermixed : Bool) : Array(String)
+      layer_results = [] of Tuple(Array(RawOccurrence), Array(String))
+
+      cli_run = ParseRun.new(Namespace.new, @actions, true, "the command line")
+      cli_extras = parse_known_args_impl(arg_strings, cli_run.namespace, intermixed, cli_run)
+      layer_results << {cli_run.occurrences, cli_extras}
+
+      layers.each do |layer|
+        entries = case layer
+                  when Source
+                    layer.entries(self)
+                  else
+                    result = [] of SourceEntry
+                    layer.each { |value| result << Token.new(value, nil) }
+                    result
+                  end
+
+        tokens = [] of Token
+        assignments = [] of Assignment
+        entries.each do |entry|
+          case entry
+          when Token      then tokens << entry
+          when Assignment then assignments << entry
+          end
+        end
+        values = tokens.map(&.value)
+        labels = tokens.map(&.source)
+        all_same = labels.empty? || labels.all? { |label| label == labels.first }
+        run = ParseRun.new(Namespace.new, @actions, true, nil, all_same ? nil : labels)
+        run.source = labels.first? if all_same
+        extras = parse_known_args_impl(values, run.namespace, intermixed, run, false)
+        occurrences = run.occurrences.dup
+        assignments.each do |assignment|
+          occurrences << RawOccurrence.new(assignment.argument, [] of String, nil,
+            assignment.source, run.next_sequence, assignment.value, true, assignment.convert)
+        end
+        layer_results << {occurrences, extras}
+      end
+
+      extras = [] of String
+      layer_results.each { |(_, layer_extras)| extras.concat(layer_extras) }
+
+      group_owner = {} of MutuallyExclusiveGroup => Int32
+      layer_results.each_with_index do |(occurrences, _), priority|
+        occurrences.each do |occurrence|
+          @groups.each do |group|
+            next unless group.arguments.includes?(occurrence.action)
+            existing = group_owner[group]?
+            group_owner[group] = priority if existing.nil? || priority < existing
+          end
+        end
+      end
+
+      dest_owner = {} of String => Int32
+      layer_results.each_with_index do |(occurrences, _), priority|
+        occurrences.each do |occurrence|
+          group = @groups.find { |candidate| candidate.arguments.includes?(occurrence.action) }
+          if group && (owner = group_owner[group]?) && priority > owner
+            next
+          end
+          key = occurrence_key(occurrence.action)
+          dest_owner[key] = priority unless dest_owner.has_key?(key)
+        end
+      end
+
+      selected = [] of RawOccurrence
+      layer_results.each_with_index do |(occurrences, _), priority|
+        occurrences.each do |occurrence|
+          group = @groups.find { |candidate| candidate.arguments.includes?(occurrence.action) }
+          if group && (owner = group_owner[group]?) && priority > owner
+            next
+          end
+          key = occurrence_key(occurrence.action)
+          selected << occurrence if dest_owner[key]? == priority
+        end
+      end
+
+      execute_occurrences(namespace, selected)
+      extras
+    end
+
+    private def execute_occurrences(namespace : Namespace,
+                                    occurrences : Array(RawOccurrence)) : Nil
+      run = ParseRun.new(namespace, @actions, false, nil)
+      occurrences.each do |occurrence|
+        action = occurrence.action
+        run.current_source = occurrence.source
+        run.seen_actions << action
+        explicit = action.option? || !occurrence.arg_strings.empty? || occurrence.has_explicit_value
+        if explicit
+          run.seen_non_default << action
+        end
+
+        if action.deprecated
+          warning_key = occurrence.option_string || action.dest
+          unless run.warned.includes?(warning_key)
+            if option_string = occurrence.option_string
+              warning("option '#{option_string}' is deprecated")
+            else
+              warning("argument '#{action.dest}' is deprecated")
+            end
+            run.warned << warning_key
+          end
+        end
+
+        if occurrence.has_explicit_value
+          if occurrence.convert_value && (raw = occurrence.explicit_value).is_a?(String)
+            value = action.convert(raw)
+            check_value(action, value)
+            perform(run, action, value, occurrence.option_string)
+          else
+            unless action.dest_suppressed
+              namespace[action.dest] = occurrence.explicit_value
+            end
+          end
+          unless action.dest_suppressed
+            namespace.record_source(action.dest, occurrence.source, true)
+          end
+        else
+          values = get_values(action, occurrence.arg_strings)
+          next if values.is_a?(Suppress)
+          perform(run, action, values, occurrence.option_string)
+          unless action.dest_suppressed
+            namespace.record_source(action.dest, occurrence.source, true)
+          end
+        end
+      end
+      check_required(run)
     end
 
     # Writes a message to an IO without adding a newline, like CPython's
@@ -1771,12 +1984,14 @@ module Argparse
     end
 
     private def parse_known_args_impl(arg_strings : Array(String), namespace : Namespace,
-                                      intermixed : Bool = false) : Array(String)
-      if @fromfile_prefix_chars
+                                      intermixed : Bool = false,
+                                      run : ParseRun? = nil,
+                                      expand_fromfile : Bool = true) : Array(String)
+      if expand_fromfile && @fromfile_prefix_chars
         arg_strings = read_args_from_files(arg_strings)
       end
       pattern, option_string_indices = classify(arg_strings)
-      run = ParseRun.new(namespace, @actions)
+      run ||= ParseRun.new(namespace, @actions, false, "the command line")
 
       max_option_string_index = option_string_indices.keys.max? || -1
       start_index = 0
@@ -1847,7 +2062,7 @@ module Argparse
         end
       end
 
-      check_required(run)
+      check_required(run) unless run.collecting
       run.extras
     end
 
@@ -1962,6 +2177,9 @@ module Argparse
       option_string = option_tuple.option_string
       sep = option_tuple.sep
       explicit_arg = option_tuple.explicit_arg
+      if sources = run.token_sources
+        run.current_source = sources[start_index]? || run.source
+      end
 
       action_tuples = [] of Tuple(Argument, Array(String), String)
       stop = start_index + 1
@@ -2022,7 +2240,7 @@ module Argparse
       end
 
       action_tuples.each do |taken, args, used_option_string|
-        if taken.deprecated && !run.warned.includes?(used_option_string)
+        if !run.collecting && taken.deprecated && !run.warned.includes?(used_option_string)
           warning("option '#{used_option_string}' is deprecated")
           run.warned << used_option_string
         end
@@ -2040,6 +2258,7 @@ module Argparse
       matched = positionals[0, arg_counts.size]
       arg_counts.each_with_index do |arg_count, index|
         action = matched[index]
+        occurrence_index = start_index
         args = arg_strings[start_index, arg_count] || [] of String
         if action.nargs != "..."
           if (dash = pattern.index('-', start_index)) && dash < start_index + arg_count
@@ -2051,7 +2270,10 @@ module Argparse
           end
         end
         start_index += arg_count
-        if !args.empty? && action.deprecated && !run.warned.includes?(action.dest)
+        if sources = run.token_sources
+          run.current_source = sources[occurrence_index]? || run.source
+        end
+        if !run.collecting && !args.empty? && action.deprecated && !run.warned.includes?(action.dest)
           warning("argument '#{action.dest}' is deprecated")
           run.warned << action.dest
         end
@@ -2124,9 +2346,23 @@ module Argparse
                             arg_strings : Array(String),
                             option_string : String?) : Nil
       run.seen_actions << action
+      explicit = action.option? || !arg_strings.empty?
+
+      if run.collecting
+        if explicit
+          run.seen_non_default << action
+          if conflict = conflicting_action(run, action)
+            raise ArgumentError.new("not allowed with argument #{conflict.name}", action.name)
+          end
+          run.occurrences << RawOccurrence.new(action, arg_strings.dup, option_string,
+            run.current_source || run.source, run.next_sequence)
+        end
+        return
+      end
+
       values = get_values(action, arg_strings)
 
-      if action.option? || !arg_strings.empty?
+      if explicit
         run.seen_non_default << action
         if conflict = conflicting_action(run, action)
           raise ArgumentError.new("not allowed with argument #{conflict.name}", action.name)
@@ -2135,6 +2371,10 @@ module Argparse
 
       return if values.is_a?(Suppress)
       perform(run, action, values, option_string)
+      if explicit && !action.dest_suppressed
+        run.namespace.record_source(action.dest,
+          run.current_source || run.source || "the command line", true)
+      end
     end
 
     private def conflicting_action(run : ParseRun, action : Argument) : Argument?
@@ -2255,7 +2495,12 @@ module Argparse
           warning("command '#{parser_name}' is deprecated")
         end
         subnamespace, subextras = subparser.parse_known_args(remaining)
-        subnamespace.values.each { |key, value| namespace[key] = value }
+        subnamespace.values.each do |key, value|
+          namespace[key] = value
+          if label = subnamespace.source(key)
+            namespace.record_source(key, label, subnamespace.provided?(key))
+          end
+        end
         run.extras.concat(subextras)
       end
     end
