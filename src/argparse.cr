@@ -723,17 +723,10 @@ module Argparse
         next if raw.nil?
 
         case action.action
-        when "store_true", "store_false", "boolean_optional"
-          value = Environment.parse_boolean(raw, action)
-          result << Assignment.new(action, value, name, false)
-        when "count"
-          stripped = raw.strip
-          value = if stripped.matches?(/\A[+-]?\d+\z/)
-                    stripped.to_i64.as(Value)
-                  else
-                    Environment.parse_boolean(raw, action) ? 1_i64.as(Value) : 0_i64.as(Value)
-                  end
-          result << Assignment.new(action, value, name, false)
+        when "store_true", "store_false", "boolean_optional", "count"
+          # Defer parsing until this source wins so invalid overridden values
+          # do not fail the parse.
+          result << Assignment.new(action, raw, name, true)
         else
           if action.option?
             next if action.nargs == 0
@@ -1904,9 +1897,26 @@ module Argparse
 
         if occurrence.has_explicit_value
           if occurrence.convert_value && (raw = occurrence.explicit_value).is_a?(String)
-            value = action.convert(raw)
-            check_value(action, value)
-            perform(run, action, value, occurrence.option_string)
+            if action.action == "store_true" || action.action == "store_false" ||
+               action.action == "boolean_optional"
+              unless action.dest_suppressed
+                namespace[action.dest] = Environment.parse_boolean(raw, action)
+              end
+            elsif action.action == "count"
+              stripped = raw.strip
+              value = if stripped.matches?(/\A[+-]?\d+\z/)
+                        stripped.to_i64
+                      else
+                        Environment.parse_boolean(raw, action) ? 1_i64 : 0_i64
+                      end
+              unless action.dest_suppressed
+                namespace[action.dest] = value
+              end
+            else
+              value = action.convert(raw)
+              check_value(action, value)
+              perform(run, action, value, occurrence.option_string)
+            end
           else
             unless action.dest_suppressed
               namespace[action.dest] = occurrence.explicit_value

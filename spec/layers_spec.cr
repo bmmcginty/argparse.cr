@@ -169,12 +169,16 @@ describe "environment source" do
     end
   end
 
-  it "rejects unrecognized environment booleans" do
+  it "rejects unrecognized environment booleans unless overridden by a higher layer" do
     parser = Argparse::ArgumentParser.new(prog: "demo", exit_on_error: false)
     parser.add_argument("--cache", action: "store_true", env: "CACHE")
     expect_raises(Argparse::ArgumentError, "argument --cache: invalid boolean value 'maybe'") do
       parser.parse_args([] of String, Argparse::Environment.new({"CACHE" => "maybe"}))
     end
+    namespace = parser.parse_args(["--cache"],
+      Argparse::Environment.new({"CACHE" => "maybe"}))
+    namespace.bool(:cache).should eq(true)
+    namespace.source(:cache).should eq("the command line")
   end
 
   it "allows explicit false to override a lower-priority true" do
