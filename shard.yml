@@ -1,5 +1,5 @@
 name: argparse
-version: 0.2.0
+version: 0.2.1
 
 authors:
   - Brandon McGinty <git@bmcginty.us>
@@ -8,4 +8,4 @@ description: |
   A Crystal port of Python's argparse, including subcommands, argument
   groups, formatters, argument files, and CPython-compatible parsing.
 
-crystal: ">= 1.0.0"
+crystal: ">= 1.20.0"
