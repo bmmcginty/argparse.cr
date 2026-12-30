@@ -209,6 +209,27 @@ describe "environment source" do
     namespace.string(:secret).should eq("default-secret")
   end
 
+  it "derives environment names from public argument names rather than dest" do
+    parser = Argparse::ArgumentParser.new(prog: "demo", env_prefix: "APP_", exit_on_error: false)
+    parser.add_argument("--a-b", dest: "internal_value")
+    parser.add_argument("--first", "--second", dest: "alias_value")
+    parser.add_argument("-f", dest: "short_value")
+    parser.add_argument("positional")
+    env = Argparse::Environment.new({
+      "APP_A_B"          => "from-option",
+      "APP_FIRST"        => "from-alias",
+      "APP_F"            => "from-short",
+      "APP_POSITIONAL"   => "from-positional",
+      "APP_INTERNAL_VALUE" => "wrong",
+    })
+    namespace = parser.parse_args([] of String, env)
+    namespace.string(:internal_value).should eq("from-option")
+    namespace.string(:alias_value).should eq("from-alias")
+    namespace.string(:short_value).should eq("from-short")
+    namespace.string(:positional).should eq("from-positional")
+    namespace.source(:internal_value).should eq("APP_A_B")
+  end
+
   it "supports a separator for repeated and multi-value environment arguments" do
     parser = Argparse::ArgumentParser.new(prog: "demo", exit_on_error: false)
     parser.add_argument("--include", action: "append", env: "INCLUDE", env_separator: ":")

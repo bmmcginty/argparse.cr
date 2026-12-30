@@ -116,11 +116,16 @@ lines and comments are ignored, and lines after a bare `--` become positional
 arguments one per line.  Missing optional files contribute no arguments.
 
 Environment mappings are declared with `env: "VARIABLE"` or derived from
-`env_prefix:` using the destination name.  `env: false` opts an argument out.
-Boolean environment values accept case-insensitive `true`/`false`, `yes`/`no`,
-`on`/`off`, and `1`/`0`; `env_separator:` splits multi-value/repeated values.
-The source is always supplied explicitly, so environment variables are just
-another layer rather than an implicit parser behavior.
+`env_prefix:` using the public argument names: the first long option string,
+with prefix characters stripped, `-` replaced by `_`, and uppercased.  For
+example `--a-b` with `env_prefix: "APP_"` maps to `APP_A_B` even if `dest:` is
+customized.  Short-only options use their short name, and positional arguments
+fall back to their destination because they have no public option spelling.
+`env: false` opts an argument out.  Boolean environment values accept
+case-insensitive `true`/`false`, `yes`/`no`, `on`/`off`, and `1`/`0`;
+`env_separator:` splits multi-value/repeated values.  The source is always
+supplied explicitly, so environment variables are just another layer rather
+than an implicit parser behavior.
 
 All four entry points (`parse_args`, `parse_known_args`,
 `parse_intermixed_args`, and `parse_known_intermixed_args`) accept layers.
@@ -193,7 +198,7 @@ the expectations are Python's, not hand-written approximations:
 
 ```console
 $ crystal spec
-1024 examples, 0 failures
+1025 examples, 0 failures
 ```
 
 * `spec/fixtures/cpython_test_argparse.json` holds the data driven

@@ -1323,7 +1323,17 @@ module Argparse
                    nil
                  else
                    if prefix = @env_prefix
-                     "#{prefix}#{destination.upcase}"
+                     base = if option_strings.empty?
+                              destination
+                            else
+                              long = option_strings.find do |name|
+                                name.size > 1 && @prefix_chars.includes?(name[1])
+                              end
+                              source = long || option_strings.first
+                              stripped = source.lstrip(@prefix_chars).gsub('-', '_')
+                              stripped.empty? ? destination : stripped
+                            end
+                     "#{prefix}#{base.upcase}"
                    end
                  end
 
